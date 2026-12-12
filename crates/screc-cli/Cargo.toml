@@ -15,4 +15,4 @@ clap.workspace = true
 colored.workspace = true
 log.workspace = true
 fern.workspace = true
-chrono.workspace = true
+jiff.workspace = true

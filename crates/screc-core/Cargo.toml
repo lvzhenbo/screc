@@ -12,7 +12,7 @@ sha2.workspace = true
 base64.workspace = true
 m3u8-rs.workspace = true
 url.workspace = true
-chrono = { workspace = true, features = ["serde"] }
+jiff.workspace = true
 anyhow.workspace = true
 log.workspace = true
 fern.workspace = true

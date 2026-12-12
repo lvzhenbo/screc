@@ -129,11 +129,7 @@ async fn main() -> Result<()> {
 // ── CLI 专用逻辑 ──────────────────────────────────────────────────
 
 /// CLI 模式入口：使用命令行参数运行
-async fn run_cli(
-    app_config: AppConfig,
-    config_path: PathBuf,
-    has_cli_cookies: bool,
-) -> Result<()> {
+async fn run_cli(app_config: AppConfig, config_path: PathBuf, has_cli_cookies: bool) -> Result<()> {
     // 初始化日志
     let log_level = if app_config.get_debug() {
         log::LevelFilter::Debug
@@ -156,8 +152,8 @@ async fn run_cli(
 
             out.finish(format_args!(
                 "{} [{}] {}",
-                chrono::Local::now()
-                    .format("%Y-%m-%d %H:%M:%S%.3f")
+                jiff::ZonedDateTime::now()
+                    .strftime("%Y-%m-%d %H:%M:%S%.3f")
                     .to_string()
                     .cyan(),
                 level_color,

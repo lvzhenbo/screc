@@ -1,4 +1,4 @@
-use chrono::{DateTime, Local};
+use jiff::ZonedDateTime;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -24,8 +24,8 @@ pub struct ModelStatus {
     pub enabled: bool,
     pub status: ModelStreamStatus,
     pub is_recording: bool,
-    pub recording_start: Option<DateTime<Local>>,
-    pub last_check: Option<DateTime<Local>>,
+    pub recording_start: Option<ZonedDateTime>,
+    pub last_check: Option<ZonedDateTime>,
     pub file_path: Option<String>,
 }
 
@@ -62,9 +62,20 @@ impl ModelStreamStatus {
 /// 日志条目
 #[derive(Debug, Clone)]
 pub struct LogEntry {
-    pub timestamp: DateTime<Local>,
+    pub timestamp: ZonedDateTime,
     pub level: LogLevel,
     pub message: String,
+}
+
+/// 日志增量：GUI 只需追加新增条目，避免每次刷新都全量克隆
+#[derive(Debug, Default)]
+pub struct LogDelta {
+    /// 前端需要从头部丢弃的旧日志数量（达到上限后会滚动删除）
+    pub dropped: usize,
+    /// 自上次版本号之后新增的日志
+    pub entries: Vec<LogEntry>,
+    /// 拉取后的版本号
+    pub serial: u64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -94,6 +105,8 @@ pub struct SharedGuiState {
 
 struct SharedGuiStateInner {
     models: Vec<ModelStatus>,
+    /// 模特数据快照：GUI 每帧直接读这里，避免深拷贝与长时间持锁
+    models_snapshot: Arc<Vec<ModelStatus>>,
     /// 模特数据变化时递增，供 GUI 判断是否需要刷新
     models_version: u64,
     logs: VecDeque<LogEntry>,
@@ -109,11 +122,20 @@ struct SharedGuiStateInner {
     config_write_generations: HashMap<String, u64>,
 }
 
+impl SharedGuiStateInner {
+    /// 模特数据变化后重建快照，并递增版本号
+    fn rebuild_models_snapshot(&mut self) {
+        self.models_snapshot = Arc::new(self.models.clone());
+        self.models_version += 1;
+    }
+}
+
 impl SharedGuiState {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(Mutex::new(SharedGuiStateInner {
                 models: Vec::new(),
+                models_snapshot: Arc::new(Vec::new()),
                 models_version: 0,
                 logs: VecDeque::new(),
                 log_serial: 0,
@@ -181,7 +203,7 @@ impl SharedGuiState {
                 file_path: None,
             })
             .collect();
-        inner.models_version += 1;
+        inner.rebuild_models_snapshot();
 
         Ok(())
     }
@@ -242,7 +264,7 @@ impl SharedGuiState {
                 file_path: None,
             })
             .collect();
-        inner.models_version += 1;
+        inner.rebuild_models_snapshot();
     }
 
     /// 更新某个模特的直播状态
@@ -250,8 +272,8 @@ impl SharedGuiState {
         let mut inner = self.inner.lock().unwrap();
         if let Some(m) = inner.models.iter_mut().find(|m| m.username == username) {
             m.status = status;
-            m.last_check = Some(Local::now());
-            inner.models_version += 1;
+            m.last_check = Some(ZonedDateTime::now());
+            inner.rebuild_models_snapshot();
         }
     }
 
@@ -261,13 +283,13 @@ impl SharedGuiState {
         if let Some(m) = inner.models.iter_mut().find(|m| m.username == username) {
             m.is_recording = recording;
             if recording {
-                m.recording_start = Some(Local::now());
+                m.recording_start = Some(ZonedDateTime::now());
                 m.file_path = file_path;
             } else {
                 m.recording_start = None;
                 m.file_path = None;
             }
-            inner.models_version += 1;
+            inner.rebuild_models_snapshot();
         }
     }
 
@@ -275,7 +297,7 @@ impl SharedGuiState {
     pub fn push_log(&self, level: LogLevel, message: String) {
         let mut inner = self.inner.lock().unwrap();
         let entry = LogEntry {
-            timestamp: Local::now(),
+            timestamp: ZonedDateTime::now(),
             level,
             message,
         };
@@ -319,9 +341,24 @@ impl SharedGuiState {
             == Some(generation)
     }
 
-    /// 获取所有模特快照
-    pub fn get_models(&self) -> Vec<ModelStatus> {
-        self.inner.lock().unwrap().models.clone()
+    /// 获取模特列表快照（只克隆 Arc，不复制数据）
+    pub fn models_snapshot(&self) -> Arc<Vec<ModelStatus>> {
+        self.inner.lock().unwrap().models_snapshot.clone()
+    }
+
+    /// 增量拉取日志：只克隆自 `serial` 之后新增的条目
+    pub fn logs_delta(&self, serial: u64) -> LogDelta {
+        let inner = self.inner.lock().unwrap();
+        let current = inner.log_serial;
+        // logs 里保存的是最后 N 条，用总数减去长度即最早一条的序号
+        let base = current - inner.logs.len() as u64;
+        let skip = serial.saturating_sub(base) as usize;
+
+        LogDelta {
+            dropped: base.saturating_sub(serial) as usize,
+            entries: inner.logs.iter().skip(skip).cloned().collect(),
+            serial: current,
+        }
     }
 
     /// 切换模特启用状态，发送启停命令并同步到配置文件
@@ -330,7 +367,7 @@ impl SharedGuiState {
             let mut inner = self.inner.lock().unwrap();
             if let Some(m) = inner.models.iter_mut().find(|m| m.username == username) {
                 m.enabled = enabled;
-                inner.models_version += 1;
+                inner.rebuild_models_snapshot();
             }
             // 发送启停命令到管理器
             if let Some(ref tx) = inner.command_tx {
@@ -368,7 +405,7 @@ impl SharedGuiState {
                 last_check: None,
                 file_path: None,
             });
-            inner.models_version += 1;
+            inner.rebuild_models_snapshot();
             // 发送命令到管理器
             if enabled {
                 if let Some(ref tx) = inner.command_tx {
@@ -407,7 +444,7 @@ impl SharedGuiState {
                 let _ = tx.send(ModelCommand::Remove(username.to_string()));
             }
             inner.models.retain(|m| m.username != username);
-            inner.models_version += 1;
+            inner.rebuild_models_snapshot();
         }
         self.sync_config();
     }
@@ -426,7 +463,7 @@ impl SharedGuiState {
             }
             let m = inner.models.remove(ix);
             inner.models.insert(new_ix, m);
-            inner.models_version += 1;
+            inner.rebuild_models_snapshot();
         }
         // 排序结果同步到配置文件（保持 usernames 数组顺序）
         self.sync_config();

@@ -1,6 +1,6 @@
 use anyhow::{Result, anyhow};
 use base64::{Engine as _, engine::general_purpose};
-use chrono::Local;
+use jiff::ZonedDateTime;
 use log::{debug, error, info, warn};
 use reqwest::{
     Client,
@@ -96,12 +96,10 @@ struct ModelInfo {
 struct CamInfo {
     #[serde(rename = "isCamAvailable")]
     is_cam_available: bool, // 摄像头是否可用
-    #[serde(rename = "isCamActive")]
-    is_cam_active: bool, // 摄像头是否激活
     #[allow(dead_code)]
-    #[serde(rename = "streamName")]
+    #[serde(rename = "userStreamName", alias = "streamName", default)]
     stream_name: String, // 流名称（保留用于反序列化，URL 构建改用 model_id）
-    #[serde(rename = "modelToken")]
+    #[serde(rename = "modelToken", default)]
     model_token: Option<String>, // 模特令牌（用于私人秀等场景）
 }
 
@@ -839,7 +837,12 @@ impl StripChatRecorder {
                 }
                 return Err(anyhow!("API 请求失败: {}", status));
             }
-            _ => response.json().await?,
+            _ => {
+                let body = response.text().await?;
+                // 直接用 serde_json 解析，避免 reqwest 丢失具体的字段错误信息
+                serde_json::from_str::<ApiResponse>(&body)
+                    .map_err(|e| anyhow!("解析状态响应失败: {}", e))?
+            }
         };
 
         self.last_info = Some(api_response.clone());
@@ -920,7 +923,7 @@ impl StripChatRecorder {
                 let final_status = api_response
                     .cam
                     .as_ref()
-                    .filter(|cam| cam.is_cam_active)
+                    .filter(|cam| cam.is_cam_available)
                     .map_or(StreamStatus::Offline, |_| StreamStatus::Public);
 
                 // 每次都输出状态日志
@@ -1299,7 +1302,9 @@ impl StripChatRecorder {
 
     /// 生成输出文件名
     fn generate_output_filename(&self) -> PathBuf {
-        let timestamp = Local::now().format("%Y-%m-%d-%H-%M-%S");
+        let timestamp = ZonedDateTime::now()
+            .strftime("%Y-%m-%d-%H-%M-%S")
+            .to_string();
         let filename = format!("{}-{}.mp4", self.config.username, timestamp);
 
         let mut path = PathBuf::from(&self.config.output_dir);

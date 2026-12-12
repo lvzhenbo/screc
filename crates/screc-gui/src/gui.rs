@@ -1,7 +1,6 @@
 use std::rc::Rc;
 use std::time::Duration;
 
-use chrono::Local;
 use gpui_kit::AppContext as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
@@ -17,10 +16,11 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::*;
 use gpui_kit::*;
 use gpui_kit::{Pixels, Size};
+use jiff::ZonedDateTime;
 
 use screc_core::config::AppConfig;
 
-use crate::shared_state::{LogEntry, LogLevel, ModelStreamStatus, SharedGuiState};
+use crate::shared_state::{LogEntry, LogLevel, ModelStatus, ModelStreamStatus, SharedGuiState};
 
 /// 底部状态栏时钟：独立实体每秒自刷新，避免拖动主视图全量重渲染
 struct ClockView {
@@ -46,7 +46,10 @@ impl Render for ClockView {
         div()
             .text_xs()
             .text_color(cx.theme().muted_foreground)
-            .child(format!("{}", Local::now().format("%Y-%m-%d %H:%M:%S")))
+            .child(format!(
+                "{}",
+                ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S")
+            ))
     }
 }
 
@@ -74,8 +77,8 @@ pub struct AppView {
     settings_new_config_path: Entity<InputState>,
     settings_config_switch_error: Option<String>,
 
-    // 日志列表缓存（避免每次渲染全量克隆，仅当日志版本变化时重建）
-    log_cache: Rc<Vec<LogEntry>>,
+    // 日志列表缓存（只追加新增条目，避免每次刷新全量克隆）
+    log_cache: Vec<LogEntry>,
     log_item_sizes: Rc<Vec<Size<Pixels>>>,
     log_cache_version: u64,
     /// 已自动滚动到的日志版本
@@ -173,7 +176,7 @@ impl AppView {
             settings_new_config_path,
             settings_config_switch_error: None,
 
-            log_cache: Rc::new(Vec::new()),
+            log_cache: Vec::new(),
             log_item_sizes: Rc::new(Vec::new()),
             log_cache_version: 0,
             last_auto_scroll_version: 0,
@@ -228,22 +231,22 @@ impl AppView {
     }
 
     /// 格式化录制时长
-    fn format_duration(start: &chrono::DateTime<Local>) -> String {
-        let dur = Local::now().signed_duration_since(start);
-        let hours = dur.num_hours();
-        let mins = dur.num_minutes() % 60;
-        let secs = dur.num_seconds() % 60;
+    fn format_duration(start: &ZonedDateTime) -> String {
+        let elapsed = (ZonedDateTime::now().timestamp() - start.timestamp())
+            .as_secs()
+            .max(0);
+        let hours = elapsed / 3600;
+        let mins = (elapsed % 3600) / 60;
+        let secs = elapsed % 60;
         format!("{:02}:{:02}:{:02}", hours, mins, secs)
     }
 
-    /// 渲染模特状态列表
+    /// 渲染模特状态列表（models 由 render 统一获取，避免一帧内重复克隆）
     fn render_model_list(
         &mut self,
-        _window: &mut Window,
+        models: &[ModelStatus],
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let models = self.gui_state.get_models();
-
         // 逐行构建表格数据
         let mut rows: Vec<TableRow> = Vec::new();
         for (row_ix, model) in models.iter().enumerate() {
@@ -484,28 +487,26 @@ impl AppView {
     }
 
     /// 渲染日志面板
-    fn render_log_panel(
-        &mut self,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn render_log_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         // 每行固定高度（虚拟列表要求），与渲染时 .h(row_height) 保持一致
         let row_height = px(20.);
 
-        // 仅当日志版本变化时重建缓存，避免每次渲染全量克隆最多 10 万条日志
+        // 仅追加新增日志（最多 10 万条），避免每次刷新全量克隆
         let log_version = self.gui_state.log_version();
         if log_version != self.log_cache_version {
-            self.log_cache = Rc::new(self.gui_state.get_logs());
-            self.log_item_sizes = Rc::new(
-                (0..self.log_cache.len())
-                    .map(|_| size(px(0.), row_height))
-                    .collect::<Vec<_>>(),
-            );
-            self.log_cache_version = log_version;
+            let delta = self.gui_state.logs_delta(self.log_cache_version);
+            if delta.dropped > self.log_cache.len() {
+                // 与共享状态不同步（例如刚切换过配置），退回全量重建
+                self.log_cache = self.gui_state.get_logs();
+            } else {
+                self.log_cache.drain(..delta.dropped);
+                self.log_cache.extend(delta.entries);
+            }
+            self.log_item_sizes = Rc::new(vec![size(px(0.), row_height); self.log_cache.len()]);
+            self.log_cache_version = delta.serial;
         }
         let log_count = self.log_cache.len();
         let item_sizes = self.log_item_sizes.clone();
-        let logs_for_closure = self.log_cache.clone();
         let log_font_clone = self.log_font.clone();
 
         // 自动滚动到底部（仅在新日志到达或重新开启自动滚动时触发）
@@ -513,6 +514,7 @@ impl AppView {
             && log_count > 0
             && (log_version != self.last_auto_scroll_version || self.auto_scroll_pending)
         {
+            // 用缓存里的真实下标，而不是 scroll_to_bottom()（它依赖上一帧的 items_count）
             self.log_scroll_handle
                 .scroll_to_item(log_count - 1, ScrollStrategy::Top);
             self.last_auto_scroll_version = log_version;
@@ -578,10 +580,10 @@ impl AppView {
                             cx.entity().clone(),
                             "log-list",
                             item_sizes,
-                            move |_this: &mut AppView, range, _, cx| {
+                            move |this: &mut AppView, range, _, cx| {
                                 range
                                     .map(|ix| {
-                                        let entry = &logs_for_closure[ix];
+                                        let entry = &this.log_cache[ix];
                                         let level_color = match entry.level {
                                             LogLevel::Info => cx.theme().success,
                                             LogLevel::Warn => cx.theme().warning,
@@ -590,7 +592,7 @@ impl AppView {
                                         };
                                         let level_label = entry.level.label().to_string();
                                         let time_str =
-                                            entry.timestamp.format("%H:%M:%S%.3f").to_string();
+                                            entry.timestamp.strftime("%H:%M:%S%.3f").to_string();
 
                                         div()
                                             .h(row_height)
@@ -1101,8 +1103,9 @@ impl AppView {
 }
 
 impl Render for AppView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let models = self.gui_state.get_models();
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // 快照只克隆 Arc，标题栏计数和表格共用同一份数据
+        let models = self.gui_state.models_snapshot();
         let online_count = models
             .iter()
             .filter(|m| m.status == ModelStreamStatus::Public)
@@ -1217,9 +1220,9 @@ impl Render for AppView {
             // 内容区域
             .child(div().v_flex().flex_1().min_h_0().w_full().p_4().child(
                 if self.selected_tab == 0 {
-                    self.render_model_list(window, cx).into_any_element()
+                    self.render_model_list(&models, cx).into_any_element()
                 } else if self.selected_tab == 1 {
-                    self.render_log_panel(window, cx).into_any_element()
+                    self.render_log_panel(cx).into_any_element()
                 } else {
                     self.render_settings_page(cx).into_any_element()
                 },
@@ -1260,7 +1263,9 @@ pub fn run_gui(gui_state: SharedGuiState) {
         gpui_kit::init(cx);
 
         let gui_state_clone = gui_state.clone();
-        cx.open_window(
+        // 0.13 起 open_window 异步开窗并返回 Task，需 detach 才不会在返回时被取消
+        // （gpui-kit 的 open_window 会自动包一层 Root，通知/对话框依赖它）
+        gpui_kit::open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
@@ -1273,11 +1278,9 @@ pub fn run_gui(gui_state: SharedGuiState) {
                 }),
                 ..Default::default()
             },
-            |window, cx| {
-                let view = cx.new(|cx| AppView::new(gui_state_clone, window, cx));
-                cx.new(|cx| Root::new(view, window, cx))
-            },
+            cx,
+            |window, cx| cx.new(|cx| AppView::new(gui_state_clone, window, cx)),
         )
-        .expect("无法打开窗口");
+        .detach_and_log_err(cx);
     });
 }

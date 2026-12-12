@@ -69,7 +69,14 @@ async fn run_gui_mode(app_config: AppConfig, config_path: PathBuf) -> Result<()>
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
     gui_state.set_command_sender(cmd_tx);
 
-    let mut dispatch = fern::Dispatch::new().level(log_level);
+    // 第三方依赖默认只保留警告及以上：
+    // - gpui 每帧输出可访问性等 debug 日志（如 "Sending a11y tree update"），会刷满日志面板
+    // - reqwest 的 cookie store 会把完整 Cookie 值打进日志
+    // 仅本项目的 crate 按配置的日志级别输出
+    let mut dispatch = fern::Dispatch::new()
+        .level(log::LevelFilter::Warn)
+        .level_for("screc_core", log_level)
+        .level_for("screc_gui", log_level);
 
     // 文件日志
     if app_config.get_log_to_file() {
@@ -220,7 +227,7 @@ async fn run_model_manager(
                         }
                     }
                     Some(ModelCommand::StartAll) => {
-                        let models = gui_state.get_models();
+                        let models = gui_state.models_snapshot();
                         let to_start: Vec<String> = models
                             .iter()
                             .filter(|m| m.enabled && !active.contains_key(&m.username))

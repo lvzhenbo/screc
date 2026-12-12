@@ -1,5 +1,6 @@
 pub mod config;
 pub mod downloader;
+pub mod mp4;
 pub mod stripchat;
 pub mod utils;
 
@@ -41,7 +42,7 @@ pub fn create_file_logger(app_config: &AppConfig) -> Option<fern::Dispatch> {
                 .format(|out, message, record| {
                     out.finish(format_args!(
                         "{} [{}] {}",
-                        chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f"),
+                        jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S%.3f"),
                         record.level(),
                         message
                     ))

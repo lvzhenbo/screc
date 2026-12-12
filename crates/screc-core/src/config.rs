@@ -227,7 +227,9 @@ impl AppConfig {
 
     /// 生成默认的日志文件路径
     pub fn generate_log_path(&self) -> PathBuf {
-        let timestamp = chrono::Local::now().format("%Y-%m-%d-%H-%M-%S");
+        let timestamp = jiff::ZonedDateTime::now()
+            .strftime("%Y-%m-%d-%H-%M-%S")
+            .to_string();
         let filename = format!("screc-{}.log", timestamp);
         let log_dir = self.get_log_file_path();
 
