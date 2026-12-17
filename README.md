@@ -90,36 +90,35 @@ screc -u "streamer1" --proxy "socks5://127.0.0.1:1080" --cookies "session_id=abc
 
 ### GUI
 
-直接运行 `screc-gui` 即可。GUI 自动读取同目录下的 `config.json` 配置文件。
+直接运行 `screc-gui` 即可。GUI 自动读取同目录下的 `config.json` 配置文件，以「Screc 录制管理器」工作台呈现：
 
-GUI 提供：
-
-- **模特状态表格** — 实时显示各模特的直播状态、录制状态、录制时长、文件路径
-- **录制设置** — 在设置页调整输出目录、分辨率、检查间隔、录制分段模式及阈值等
-- **模特管理** — 动态添加/删除/启用/禁用模特
-- **实时日志** — 彩色日志查看，支持自动滚动
-- **主题同步** — 跟随系统主题
+- **总览** — 在线模特、正在录制、今日录制、录制库占用等指标卡；正在录制的模特（实时计时与当前分段文件）；最近录制（可直接播放或打开所在目录）；需要关注的告警，可一键跳转到录制文件或日志页
+- **模特** — 搜索、按状态筛选、全部启用/停用；输入用户名回车即可添加；点击模特打开右侧详情面板，查看当前录制、该模特的最近录制历史与最近日志，并可启用/停用或删除
+- **录制文件** — 后台扫描输出目录生成录制库，显示模特、文件名、时长（纯 Rust 解析 MP4，无需 ffprobe）、大小、修改时间与状态（已完成 / 录制中 / 转换中 / 残留）；支持搜索、筛选、排序、用系统播放器打开、打开所在目录、删除（二次确认）以及一键清理残留临时文件
+- **日志** — 按级别过滤（阈值语义，如「警告」包含错误）、关键字搜索、自动滚动、超长行可横向滚动查看）、导出到文件、清空
+- **设置** — 录制、网络、日志设置，配置文件切换，以及打开输出目录快捷操作
+- **主题同步** — 跟随系统主题；左侧导航带实时徽标（在线/总数、录制文件数、告警数）
 
 ## 命令行参数
 
-| 参数                | 短参数 | 类型   | 默认值        | 描述                           |
-| ------------------- | ------ | ------ | ------------- | ------------------------------ |
-| `--config`          | `-c`   | String | `config.json` | 配置文件路径                   |
-| `--usernames`       | `-u`   | String | —             | 要录制的用户名，多个用逗号分隔 |
-| `--output-dir`      | `-o`   | String | `downloads`   | 录制文件输出目录               |
-| `--resolution`      | `-r`   | u32    | `1080`        | 期望的视频分辨率高度           |
-| `--check-interval`  | —      | u64    | `30`          | 离线时的检查间隔（秒）         |
-| `--segment-mode`    | —      | String | `none`        | 录制分段模式：`none` 不分段 / `duration` 按时长 / `size` 按文件大小 |
-| `--segment-duration`| —      | u64    | `60`          | 按时长分段时的单段时长（分钟） |
-| `--segment-size`    | —      | u64    | `1024`        | 按文件大小分段时的单段大小（MB） |
-| `--debug`           | `-d`   | Flag   | `false`       | 启用调试日志                   |
-| `--proxy`           | —      | String | —             | 代理服务器 URL                 |
-| `--proxy-username`  | —      | String | —             | 代理认证用户名                 |
-| `--proxy-password`  | —      | String | —             | 代理认证密码                   |
-| `--log-to-file`     | —      | Flag   | `true`        | 是否输出日志到文件             |
-| `--log-file`        | —      | String | 自动生成      | 日志文件路径                   |
-| `--cookies`         | —      | String | —             | Cookie 字符串                  |
-| `--generate-config` | —      | String | `config.json` | 生成默认配置文件（独立功能）   |
+| 参数                 | 短参数 | 类型   | 默认值        | 描述                                                                |
+| -------------------- | ------ | ------ | ------------- | ------------------------------------------------------------------- |
+| `--config`           | `-c`   | String | `config.json` | 配置文件路径                                                        |
+| `--usernames`        | `-u`   | String | —             | 要录制的用户名，多个用逗号分隔                                      |
+| `--output-dir`       | `-o`   | String | `downloads`   | 录制文件输出目录                                                    |
+| `--resolution`       | `-r`   | u32    | `1080`        | 期望的视频分辨率高度                                                |
+| `--check-interval`   | —      | u64    | `30`          | 离线时的检查间隔（秒）                                              |
+| `--segment-mode`     | —      | String | `none`        | 录制分段模式：`none` 不分段 / `duration` 按时长 / `size` 按文件大小 |
+| `--segment-duration` | —      | u64    | `60`          | 按时长分段时的单段时长（分钟）                                      |
+| `--segment-size`     | —      | u64    | `1024`        | 按文件大小分段时的单段大小（MB）                                    |
+| `--debug`            | `-d`   | Flag   | `false`       | 启用调试日志                                                        |
+| `--proxy`            | —      | String | —             | 代理服务器 URL                                                      |
+| `--proxy-username`   | —      | String | —             | 代理认证用户名                                                      |
+| `--proxy-password`   | —      | String | —             | 代理认证密码                                                        |
+| `--log-to-file`      | —      | Flag   | `true`        | 是否输出日志到文件                                                  |
+| `--log-file`         | —      | String | 自动生成      | 日志文件路径                                                        |
+| `--cookies`          | —      | String | —             | Cookie 字符串                                                       |
+| `--generate-config`  | —      | String | `config.json` | 生成默认配置文件（独立功能）                                        |
 
 ## 配置文件
 
@@ -127,23 +126,23 @@ JSON 格式。使用 `screc --generate-config` 可快速生成。
 
 ### 配置项
 
-| 选项             | 类型          | 默认值             | 描述                                     |
-| ---------------- | ------------- | ------------------ | ---------------------------------------- |
-| `usernames`      | Array[Object] | `[]`               | 模特列表，每项含 `username` 和 `enabled` |
-| `output_dir`     | String        | `"downloads"`      | 录制文件输出目录                         |
-| `resolution`     | Number        | `1080`             | 期望的视频分辨率高度                     |
-| `check_interval` | Number        | `30`               | 离线检查间隔（秒）                       |
-| `segment_mode`   | String        | `"none"`           | 录制分段模式：`none` 不分段 / `duration` 按时长 / `size` 按文件大小 |
-| `segment_duration_minutes` | Number | `60`           | 按时长分段时的单段时长（分钟）           |
-| `segment_size_mb` | Number       | `1024`             | 按文件大小分段时的单段大小（MB）         |
-| `debug`          | Boolean       | `false`            | 启用调试日志                             |
-| `proxy`          | String/null   | `null`             | 代理服务器 URL                           |
-| `proxy_username` | String/null   | `null`             | 代理认证用户名                           |
-| `proxy_password` | String/null   | `null`             | 代理认证密码                             |
-| `user_agent`     | String        | `"Mozilla/5.0..."` | HTTP User-Agent                          |
-| `log_to_file`    | Boolean       | `true`             | 是否输出日志到文件                       |
-| `log_file_path`  | String        | `"logs"`           | 日志文件目录                             |
-| `cookies`        | String/null   | `null`             | Cookie 字符串                            |
+| 选项                       | 类型          | 默认值             | 描述                                                                |
+| -------------------------- | ------------- | ------------------ | ------------------------------------------------------------------- |
+| `usernames`                | Array[Object] | `[]`               | 模特列表，每项含 `username` 和 `enabled`                            |
+| `output_dir`               | String        | `"downloads"`      | 录制文件输出目录                                                    |
+| `resolution`               | Number        | `1080`             | 期望的视频分辨率高度                                                |
+| `check_interval`           | Number        | `30`               | 离线检查间隔（秒）                                                  |
+| `segment_mode`             | String        | `"none"`           | 录制分段模式：`none` 不分段 / `duration` 按时长 / `size` 按文件大小 |
+| `segment_duration_minutes` | Number        | `60`               | 按时长分段时的单段时长（分钟）                                      |
+| `segment_size_mb`          | Number        | `1024`             | 按文件大小分段时的单段大小（MB）                                    |
+| `debug`                    | Boolean       | `false`            | 启用调试日志                                                        |
+| `proxy`                    | String/null   | `null`             | 代理服务器 URL                                                      |
+| `proxy_username`           | String/null   | `null`             | 代理认证用户名                                                      |
+| `proxy_password`           | String/null   | `null`             | 代理认证密码                                                        |
+| `user_agent`               | String        | `"Mozilla/5.0..."` | HTTP User-Agent                                                     |
+| `log_to_file`              | Boolean       | `true`             | 是否输出日志到文件                                                  |
+| `log_file_path`            | String        | `"logs"`           | 日志文件目录                                                        |
+| `cookies`                  | String/null   | `null`             | Cookie 字符串                                                       |
 
 ### 示例
 
@@ -232,28 +231,28 @@ logs/screc-YYYY-MM-DD-HH-MM-SS.log                   # 日志文件
 
 ## 故障排除
 
-| 问题         | 解决方案                                 |
-| ------------ | ---------------------------------------- |
+| 问题         | 解决方案                                     |
+| ------------ | -------------------------------------------- |
 | 编译失败     | 运行 `rustup update stable` 更新 Rust 工具链 |
-| FFmpeg 错误  | 安装 FFmpeg 并添加到 PATH                |
-| 网络连接失败 | 检查网络，配置代理                       |
-| API 访问失败 | 更换代理或稍后重试                       |
-| 磁盘空间不足 | 清理空间或更改输出目录（高清约 1-3GB/h） |
-| Cookie 无效  | 检查格式和过期时间，重新获取             |
-| 程序无法关闭 | 等待 60 秒超时或强制终止                 |
+| FFmpeg 错误  | 安装 FFmpeg 并添加到 PATH                    |
+| 网络连接失败 | 检查网络，配置代理                           |
+| API 访问失败 | 更换代理或稍后重试                           |
+| 磁盘空间不足 | 清理空间或更改输出目录（高清约 1-3GB/h）     |
+| Cookie 无效  | 检查格式和过期时间，重新获取                 |
+| 程序无法关闭 | 等待 60 秒超时或强制终止                     |
 
 ## 主要依赖
 
-| 库                        | 用途                                                     |
-| ------------------------- | -------------------------------------------------------- |
-| `tokio`                   | 异步运行时                                               |
-| `reqwest`                 | HTTP 客户端（含 cookies / SOCKS5）                       |
-| `clap`                    | 命令行参数解析                                           |
-| `serde` / `serde_json`    | JSON 序列化                                              |
-| `m3u8-rs`                 | M3U8 播放列表解析                                        |
-| `sha2` / `base64`         | 加密流解密                                               |
-| `fern` / `log`            | 日志系统                                                 |
-| `gpui-kit` 0.6 | GUI 框架、组件和图标资源（[GPUI Kit](https://github.com/longbridge/gpui-kit)），统一管理匹配的 GPUI 依赖 |
+| 库                     | 用途                                                                                                     |
+| ---------------------- | -------------------------------------------------------------------------------------------------------- |
+| `tokio`                | 异步运行时                                                                                               |
+| `reqwest`              | HTTP 客户端（含 cookies / SOCKS5）                                                                       |
+| `clap`                 | 命令行参数解析                                                                                           |
+| `serde` / `serde_json` | JSON 序列化                                                                                              |
+| `m3u8-rs`              | M3U8 播放列表解析                                                                                        |
+| `sha2` / `base64`      | 加密流解密                                                                                               |
+| `fern` / `log`         | 日志系统                                                                                                 |
+| `gpui-kit` 0.6         | GUI 框架、组件和图标资源（[GPUI Kit](https://github.com/longbridge/gpui-kit)），统一管理匹配的 GPUI 依赖 |
 
 ## 许可证
 

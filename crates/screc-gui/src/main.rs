@@ -38,14 +38,29 @@ impl RecorderCallback for GuiRecorderCallback {
     fn on_recording_start(&self, username: &str, file_path: &str) {
         self.0
             .set_recording(username, true, Some(file_path.to_string()));
+        self.0.request_recordings_refresh();
     }
 
     fn on_recording_stop(&self, username: &str) {
         self.0.set_recording(username, false, None);
+        self.0.request_recordings_refresh();
     }
 
     fn on_segment_change(&self, username: &str, file_path: &str) {
         self.0.update_file_path(username, file_path.to_string());
+        self.0.request_recordings_refresh();
+    }
+
+    fn on_segment_finalize_start(&self, _username: &str, temp_path: &str) {
+        self.0
+            .set_file_finalizing(std::path::PathBuf::from(temp_path), true);
+        self.0.request_recordings_refresh();
+    }
+
+    fn on_segment_finalize_end(&self, _username: &str, temp_path: &str) {
+        self.0
+            .set_file_finalizing(std::path::PathBuf::from(temp_path), false);
+        self.0.request_recordings_refresh();
     }
 }
 
@@ -140,6 +155,8 @@ async fn run_gui_mode(app_config: AppConfig, config_path: PathBuf) -> Result<()>
     let (shutdown_tx, shutdown_rx) = broadcast::channel(1);
     let shared_app_config = Arc::new(Mutex::new(app_config));
     gui_state.set_app_config(shared_app_config.clone());
+    // 启动时即扫描一次录制库，供总览与录制文件页使用
+    gui_state.request_recordings_refresh();
     // 直接传 PathBuf，录制任务创建时再动态判断文件是否存在
     // （首次运行无配置文件时，GUI 可能会先创建 config.json）
     let shared_config_path = config_path;

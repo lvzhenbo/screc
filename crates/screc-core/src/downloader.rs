@@ -299,12 +299,14 @@ impl HlsDownloader {
                                     );
                                     let username = self.username.clone();
                                     let has_init = self.has_init_header;
+                                    let callback = self.callback.clone();
                                     self.pending_finalizes.push(tokio::spawn(
                                         Self::finalize_segment(
                                             username,
                                             finished_temp,
                                             finished_output,
                                             has_init,
+                                            callback,
                                         ),
                                     ));
 
@@ -427,6 +429,7 @@ impl HlsDownloader {
                 temp_path.clone(),
                 current_output_path.clone(),
                 self.has_init_header,
+                self.callback.clone(),
             )
             .await;
         } else {
@@ -453,7 +456,13 @@ impl HlsDownloader {
         temp_path: PathBuf,
         output_path: PathBuf,
         has_init_header: bool,
+        callback: Option<Arc<dyn RecorderCallback>>,
     ) {
+        let temp_path_str = temp_path.display().to_string();
+        if let Some(ref cb) = callback {
+            cb.on_segment_finalize_start(&username, &temp_path_str);
+        }
+
         let original_len = std::fs::metadata(&temp_path).map(|m| m.len()).unwrap_or(0);
         // 转换前先修复结构损坏：写入过程被中断或混入损坏分片都会让 box 错位
         // 录制文件可能很大，放到阻塞线程池里扫描，避免卡住其他下载任务
@@ -532,6 +541,10 @@ impl HlsDownloader {
                     );
                 }
             }
+        }
+
+        if let Some(ref cb) = callback {
+            cb.on_segment_finalize_end(&username, &temp_path_str);
         }
     }
 
@@ -1206,6 +1219,45 @@ mod tests {
         assert_ne!(a, b);
         assert!(a.file_name().unwrap().to_string_lossy().starts_with("tester-"));
         assert_eq!(a.extension().and_then(|e| e.to_str()), Some("mp4"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct FinalizeEvents(Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl RecorderCallback for FinalizeEvents {
+        fn on_status_change(&self, _: &str, _: &crate::stripchat::StreamStatus) {}
+        fn on_recording_start(&self, _: &str, _: &str) {}
+        fn on_recording_stop(&self, _: &str) {}
+        fn on_segment_finalize_start(&self, _: &str, temp_path: &str) {
+            self.0.lock().unwrap().push(format!("start:{temp_path}"));
+        }
+        fn on_segment_finalize_end(&self, _: &str, temp_path: &str) {
+            self.0.lock().unwrap().push(format!("end:{temp_path}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn finalize_segment_notifies_start_and_end() {
+        let dir = std::env::temp_dir().join(format!("screc-finalize-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let temp = dir.join("tester-2026-01-01-00-00-00.tmp.mp4");
+        // 小于 MIN_SEGMENT_SIZE：不会调用 ffmpeg，删除临时文件后返回
+        std::fs::write(&temp, vec![0u8; 16]).unwrap();
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        HlsDownloader::finalize_segment(
+            "tester".into(),
+            temp.clone(),
+            dir.join("tester-2026-01-01-00-00-00.mp4"),
+            false,
+            Some(Arc::new(FinalizeEvents(events.clone()))),
+        )
+        .await;
+        let temp_str = temp.display().to_string();
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![format!("start:{temp_str}"), format!("end:{temp_str}")]
+        );
+        assert!(!temp.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

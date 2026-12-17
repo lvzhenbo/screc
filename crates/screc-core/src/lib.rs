@@ -1,6 +1,7 @@
 pub mod config;
 pub mod downloader;
 pub mod mp4;
+pub mod recordings;
 pub mod stripchat;
 pub mod utils;
 

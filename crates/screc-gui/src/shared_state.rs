@@ -1,9 +1,11 @@
 use jiff::ZonedDateTime;
-use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use screc_core::config::{AppConfig, ModelEntry};
+use screc_core::recordings::{RecordingFile, RecordingsScan};
 
 /// GUI → 录制管理器的命令
 pub enum ModelCommand {
@@ -76,6 +78,8 @@ pub struct LogDelta {
     pub entries: Vec<LogEntry>,
     /// 拉取后的版本号
     pub serial: u64,
+    /// 日志被清空/重置，前端需要全量重建缓存
+    pub reset: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -120,6 +124,18 @@ struct SharedGuiStateInner {
     config_version: u64,
     /// 配置字段 → 写入代数，用于合并连续防抖写入
     config_write_generations: HashMap<String, u64>,
+    /// 日志重置代数：clear_logs 时递增，前端据此全量重建日志缓存
+    log_generation: u64,
+    recordings_snapshot: Arc<Vec<RecordingFile>>,
+    recordings_version: u64,
+    recordings_scanning: bool,
+    recordings_pending_rescan: bool,
+    recordings_error: Option<String>,
+    last_recordings_scan: Option<Instant>,
+    /// 正在后台修复/转封装的分段临时文件
+    finalizing_files: HashSet<PathBuf>,
+    /// 收尾文件集合变化时递增，供页面判断派生视图缓存是否失效
+    finalizing_version: u64,
 }
 
 impl SharedGuiStateInner {
@@ -146,6 +162,15 @@ impl SharedGuiState {
                 app_config: None,
                 config_version: 0,
                 config_write_generations: HashMap::new(),
+                log_generation: 0,
+                recordings_snapshot: Arc::new(Vec::new()),
+                recordings_version: 0,
+                recordings_scanning: false,
+                recordings_pending_rescan: false,
+                recordings_error: None,
+                last_recordings_scan: None,
+                finalizing_files: HashSet::new(),
+                finalizing_version: 0,
             })),
         }
     }
@@ -204,7 +229,10 @@ impl SharedGuiState {
             })
             .collect();
         inner.rebuild_models_snapshot();
+        drop(inner);
 
+        // 配置切换后输出目录可能变化，立即重新扫描录制库
+        self.request_recordings_refresh();
         Ok(())
     }
 
@@ -322,6 +350,166 @@ impl SharedGuiState {
         self.inner.lock().unwrap().log_serial
     }
 
+    /// 日志重置代数：清空日志时递增
+    pub fn log_generation(&self) -> u64 {
+        self.inner.lock().unwrap().log_generation
+    }
+
+    /// 清空 GUI 内存中的日志（不影响日志文件）
+    pub fn clear_logs(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.logs.clear();
+        inner.log_serial = inner.log_serial.wrapping_add(1);
+        inner.log_generation = inner.log_generation.wrapping_add(1);
+    }
+
+    /// 最近 N 条 Warn/Error 日志（最新在前），用于总览“需要关注”
+    pub fn recent_problem_logs(&self, limit: usize) -> Vec<LogEntry> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let inner = self.inner.lock().unwrap();
+        inner
+            .logs
+            .iter()
+            .rev()
+            .filter(|e| matches!(e.level, LogLevel::Warn | LogLevel::Error))
+            .take(limit)
+            .cloned()
+            .collect()
+    }
+
+    /// 消息中包含用户名的最近 N 条日志（忽略大小写，最新在前）
+    pub fn logs_for_model(&self, username: &str, limit: usize) -> Vec<LogEntry> {
+        if limit == 0 || username.is_empty() {
+            return Vec::new();
+        }
+        let needle = username.to_lowercase();
+        let inner = self.inner.lock().unwrap();
+        inner
+            .logs
+            .iter()
+            .rev()
+            .filter(|e| e.message.to_lowercase().contains(&needle))
+            .take(limit)
+            .cloned()
+            .collect()
+    }
+
+    /// 录制库快照（只克隆 Arc）
+    pub fn recordings_snapshot(&self) -> Arc<Vec<RecordingFile>> {
+        self.inner.lock().unwrap().recordings_snapshot.clone()
+    }
+
+    pub fn recordings_version(&self) -> u64 {
+        self.inner.lock().unwrap().recordings_version
+    }
+
+    pub fn is_scanning_recordings(&self) -> bool {
+        self.inner.lock().unwrap().recordings_scanning
+    }
+
+    pub fn recordings_error(&self) -> Option<String> {
+        self.inner.lock().unwrap().recordings_error.clone()
+    }
+
+    /// 请求后台重新扫描录制库；扫描期间的重复请求合并为一次补扫
+    pub fn request_recordings_refresh(&self) {
+        let app_config = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.recordings_scanning {
+                inner.recordings_pending_rescan = true;
+                return;
+            }
+            inner.recordings_scanning = true;
+            inner.app_config.clone()
+        };
+        let Some(app_config) = app_config else {
+            self.inner.lock().unwrap().recordings_scanning = false;
+            return;
+        };
+
+        let state = self.clone();
+        tokio::spawn(async move {
+            let scan_result = tokio::task::spawn_blocking(move || {
+                let output_dir =
+                    tokio::task::block_in_place(|| app_config.blocking_lock()).get_output_dir();
+                screc_core::recordings::scan_recordings(Path::new(&output_dir))
+            })
+            .await;
+
+            let scan = match scan_result {
+                Ok(scan) => scan,
+                Err(e) => RecordingsScan {
+                    error: Some(format!("扫描录制库失败: {}", e)),
+                    ..Default::default()
+                },
+            };
+            state.apply_recordings_scan(scan);
+        });
+    }
+
+    /// 距上次扫描完成超过 max_age 才触发刷新
+    pub fn request_recordings_refresh_if_stale(&self, max_age: Duration) {
+        let should_refresh = {
+            let inner = self.inner.lock().unwrap();
+            !inner.recordings_scanning
+                && inner
+                    .last_recordings_scan
+                    .is_none_or(|t| t.elapsed() >= max_age)
+        };
+        if should_refresh {
+            self.request_recordings_refresh();
+        }
+    }
+
+    fn apply_recordings_scan(&self, scan: RecordingsScan) {
+        let pending = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.recordings_snapshot = Arc::new(scan.files);
+            inner.recordings_version += 1;
+            inner.recordings_error = scan.error;
+            inner.recordings_scanning = false;
+            inner.last_recordings_scan = Some(Instant::now());
+            std::mem::take(&mut inner.recordings_pending_rescan)
+        };
+        if pending {
+            self.request_recordings_refresh();
+        }
+    }
+
+    /// 标记某个临时文件是否正在后台收尾（修复/FFmpeg 转封装）
+    pub fn set_file_finalizing(&self, path: PathBuf, finalizing: bool) {
+        let mut inner = self.inner.lock().unwrap();
+        let changed = if finalizing {
+            inner.finalizing_files.insert(path)
+        } else {
+            inner.finalizing_files.remove(&path)
+        };
+        if changed {
+            inner.finalizing_version += 1;
+        }
+    }
+
+    pub fn is_file_finalizing(&self, path: &Path) -> bool {
+        self.inner.lock().unwrap().finalizing_files.contains(path)
+    }
+
+    pub fn finalizing_version(&self) -> u64 {
+        self.inner.lock().unwrap().finalizing_version
+    }
+
+    /// 当前 Warn/Error 日志总数，用于侧栏日志徽标
+    pub fn problem_log_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap()
+            .logs
+            .iter()
+            .filter(|e| matches!(e.level, LogLevel::Warn | LogLevel::Error))
+            .count()
+    }
+
     /// 模特数据版本号：任何模特数据变化时递增（用于 GUI 判断是否需要刷新）
     pub fn models_version(&self) -> u64 {
         self.inner.lock().unwrap().models_version
@@ -356,9 +544,18 @@ impl SharedGuiState {
     }
 
     /// 增量拉取日志：只克隆自 `serial` 之后新增的条目
-    pub fn logs_delta(&self, serial: u64) -> LogDelta {
+    /// `generation` 与当前不一致（日志被清空过）时返回 reset=true 与全部当前日志
+    pub fn logs_delta(&self, serial: u64, generation: u64) -> LogDelta {
         let inner = self.inner.lock().unwrap();
         let current = inner.log_serial;
+        if generation != inner.log_generation {
+            return LogDelta {
+                dropped: 0,
+                entries: inner.logs.iter().cloned().collect(),
+                serial: current,
+                reset: true,
+            };
+        }
         // logs 里保存的是最后 N 条，用总数减去长度即最早一条的序号
         let base = current - inner.logs.len() as u64;
         let skip = serial.saturating_sub(base) as usize;
@@ -367,6 +564,7 @@ impl SharedGuiState {
             dropped: base.saturating_sub(serial) as usize,
             entries: inner.logs.iter().skip(skip).cloned().collect(),
             serial: current,
+            reset: false,
         }
     }
 
@@ -512,5 +710,72 @@ impl SharedGuiState {
 
         let _ =
             AppConfig::update_field(config_path, "usernames", serde_json::Value::Array(entries));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn logs_delta_resets_after_clear() {
+        let s = SharedGuiState::new();
+        s.push_log(LogLevel::Info, "a".into());
+        s.push_log(LogLevel::Warn, "b".into());
+        let gen0 = s.log_generation();
+        let serial0 = s.log_version();
+        let d = s.logs_delta(serial0, gen0);
+        assert!(!d.reset);
+        assert!(d.entries.is_empty());
+
+        s.clear_logs();
+        let d = s.logs_delta(serial0, gen0);
+        assert!(d.reset);
+        assert!(d.entries.is_empty());
+        assert_eq!(s.get_logs().len(), 0);
+
+        s.push_log(LogLevel::Error, "c".into());
+        let d = s.logs_delta(d.serial, s.log_generation());
+        assert!(!d.reset);
+        assert_eq!(d.entries.len(), 1);
+    }
+
+    #[test]
+    fn recent_problem_logs_and_model_logs_filter_newest_first() {
+        let s = SharedGuiState::new();
+        s.push_log(LogLevel::Info, "[luna] 开始录制".into());
+        s.push_log(LogLevel::Warn, "[LUNA] 分片重试".into());
+        s.push_log(LogLevel::Error, "[mia] 录制失败".into());
+        s.push_log(LogLevel::Debug, "[luna] debug".into());
+
+        let problems = s.recent_problem_logs(10);
+        assert_eq!(problems.len(), 2);
+        assert_eq!(problems[0].message, "[mia] 录制失败");
+        assert_eq!(problems[1].message, "[LUNA] 分片重试");
+        assert_eq!(s.recent_problem_logs(1).len(), 1);
+        assert_eq!(s.problem_log_count(), 2);
+
+        let luna = s.logs_for_model("luna", 10);
+        assert_eq!(luna.len(), 3);
+        assert_eq!(luna[0].message, "[luna] debug");
+        assert_eq!(luna[2].message, "[luna] 开始录制");
+        assert_eq!(s.logs_for_model("luna", 1).len(), 1);
+    }
+
+    #[test]
+    fn finalizing_files_set_tracks_paths() {
+        let s = SharedGuiState::new();
+        let p = std::path::PathBuf::from("downloads/luna/luna-1.tmp.mp4");
+        assert!(!s.is_file_finalizing(&p));
+        let v0 = s.finalizing_version();
+        s.set_file_finalizing(p.clone(), true);
+        assert!(s.is_file_finalizing(&p));
+        assert_eq!(s.finalizing_version(), v0 + 1);
+        // 重复设置同一状态不应改变版本号
+        s.set_file_finalizing(p.clone(), true);
+        assert_eq!(s.finalizing_version(), v0 + 1);
+        s.set_file_finalizing(p.clone(), false);
+        assert!(!s.is_file_finalizing(&p));
+        assert_eq!(s.finalizing_version(), v0 + 2);
     }
 }

@@ -28,6 +28,10 @@ pub trait RecorderCallback: Send + Sync {
     fn on_recording_stop(&self, username: &str);
     /// 录制切换到新分段文件
     fn on_segment_change(&self, _username: &str, _file_path: &str) {}
+    /// 分段收尾（修复/FFmpeg 转封装）开始，供 GUI 区分“转换中”与“残留”文件
+    fn on_segment_finalize_start(&self, _username: &str, _temp_path: &str) {}
+    /// 分段收尾结束（无论成功或失败）
+    fn on_segment_finalize_end(&self, _username: &str, _temp_path: &str) {}
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
