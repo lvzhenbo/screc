@@ -726,8 +726,8 @@ fn parse_traf(data: &[u8], start: usize, end: usize) -> Option<FragmentTiming> {
 /// 单个轨道的时间线状态
 #[derive(Debug, Clone, Copy, Default)]
 struct TrackTimeline {
-    /// 当前需要加到原始 tfdt 上的偏移
-    offset: u64,
+    /// 当前需要加到原始 tfdt 上的偏移（可为负，用于把分段起点平移到 0）
+    offset: i64,
     /// 上一个分片的原始 tfdt
     last_raw: u64,
     /// 上一个分片结束时间（已含偏移）
@@ -760,9 +760,22 @@ pub struct TimestampRebaser {
     trex_defaults: HashMap<u32, u32>,
     /// 各轨道的时间线状态
     tracks: HashMap<u32, TrackTimeline>,
+    /// 下一次 rebase 是否把各轨道首个分片的 tfdt 平移为 0
+    zero_base_pending: bool,
 }
 
 impl TimestampRebaser {
+    /// 清空时间线状态，并让下一次 rebase 的首个分片从 0 开始计时（用于分段录制的新文件）
+    pub fn reset_with_zero_base(&mut self, init_data: Option<&[u8]>) {
+        *self = Self {
+            zero_base_pending: true,
+            ..Self::default()
+        };
+        if let Some(data) = init_data {
+            self.register_init(data);
+        }
+    }
+
     /// 记录初始化分片里的 trex 默认采样时长
     pub fn register_init(&mut self, data: &[u8]) {
         let Ok(top) = box_list(data, 0, data.len()) else {
@@ -808,6 +821,7 @@ impl TimestampRebaser {
     /// 修正 `data` 中时间倒退的 tfdt；没有检测到回退时返回 `None`
     pub fn rebase(&mut self, data: &mut [u8]) -> Option<RebaseReport> {
         let boxes = box_list(data, 0, data.len()).ok()?;
+        let zero_base = std::mem::take(&mut self.zero_base_pending);
         let mut patches: Vec<(usize, u8, u64)> = Vec::new();
         let mut rebased_tracks = 0usize;
         let mut overflowed_tracks = 0usize;
@@ -846,7 +860,18 @@ impl TimestampRebaser {
                     .duration_sum
                     .unwrap_or(timing.samples * default_duration);
 
-                let state = self.tracks.entry(timing.track_id).or_default();
+                // tfdt 使用各轨道自己的时间刻度，零基准必须按轨道分别平移
+                let zero_base_offset = if zero_base {
+                    i64::try_from(timing.tfdt_value)
+                        .map(|value| -value)
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let state = self.tracks.entry(timing.track_id).or_insert_with(|| TrackTimeline {
+                    offset: zero_base_offset,
+                    ..Default::default()
+                });
                 if state.gave_up {
                     state.last_raw = timing.tfdt_value;
                     continue;
@@ -854,9 +879,9 @@ impl TimestampRebaser {
 
                 if state.seen && timing.tfdt_value < state.last_raw {
                     // 时间戳回退：把新分片顺延到上一个分片之后
-                    let offset = state.last_end.saturating_sub(timing.tfdt_value);
-                    let value = timing.tfdt_value.saturating_add(offset);
-                    if timing.tfdt_version == 0 && value > u32::MAX as u64 {
+                    let offset = state.last_end.saturating_sub(timing.tfdt_value) as i64;
+                    let value = timing.tfdt_value as i128 + offset as i128;
+                    if timing.tfdt_version == 0 && !(0..=u32::MAX as i128).contains(&value) {
                         // 32 位 tfdt 装不下，原地修改做不到（需要改变 box 大小）
                         state.gave_up = true;
                         overflowed_tracks += 1;
@@ -865,10 +890,12 @@ impl TimestampRebaser {
                     }
                     state.offset = offset;
                     rebased_tracks += 1;
-                    max_offset = max_offset.max(offset);
+                    max_offset = max_offset.max(offset as u64);
                 }
 
-                let new_value = timing.tfdt_value.saturating_add(state.offset);
+                let new_value =
+                    (timing.tfdt_value as i128 + state.offset as i128).clamp(0, u64::MAX as i128)
+                        as u64;
                 if new_value != timing.tfdt_value {
                     patches.push((timing.tfdt_pos, timing.tfdt_version, new_value));
                 }
@@ -1344,5 +1371,99 @@ mod tests {
         let mut after = timestamped_fragment(1, 2, 10_000, 10);
         assert!(rebaser.rebase(&mut after).is_none());
         assert_eq!(fragment_decode_time(&after), 10_000);
+    }
+
+    #[test]
+    fn rebase_zero_base_starts_new_file_at_zero() {
+        let mut rebaser = TimestampRebaser::default();
+        // 模拟直播已进行一段时间（tfdt = 50_000）
+        let mut first = timestamped_fragment(1, 7, 50_000, 10);
+        rebaser.rebase(&mut first);
+
+        rebaser.reset_with_zero_base(None);
+        let mut seg_first = timestamped_fragment(1, 8, 60_000, 10);
+        let mut seg_second = timestamped_fragment(1, 9, 70_000, 10);
+        assert!(rebaser.rebase(&mut seg_first).is_none());
+        assert!(rebaser.rebase(&mut seg_second).is_none());
+        assert_eq!(fragment_decode_time(&seg_first), 0);
+        assert_eq!(fragment_decode_time(&seg_second), 10_000);
+    }
+
+    #[test]
+    fn rebase_zero_base_keeps_restart_handling() {
+        let mut rebaser = TimestampRebaser::default();
+        rebaser.reset_with_zero_base(None);
+        let mut a = timestamped_fragment(1, 1, 60_000, 10);
+        let mut b = timestamped_fragment(1, 2, 70_000, 10);
+        rebaser.rebase(&mut a);
+        rebaser.rebase(&mut b);
+
+        // 新分段内再次直播重启：tfdt 归零，应顺延而不是再归零
+        let mut restarted = timestamped_fragment(1, 1, 0, 10);
+        let report = rebaser.rebase(&mut restarted).expect("应检测到时间戳回退");
+        assert_eq!(report.rebased_tracks, 1);
+        assert_eq!(fragment_decode_time(&restarted), 20_000);
+    }
+
+    /// 构造含多个轨道 traf 的分片，每项为 (track_id, decode_time, samples)
+    fn multi_track_fragment(sequence: u32, tracks: &[(u32, u64, u32)]) -> Vec<u8> {
+        let mut moof_body = mfhd(sequence);
+        for &(track_id, decode_time, samples) in tracks {
+            let mut trun_body = 0u32.to_be_bytes().to_vec();
+            trun_body.extend_from_slice(&samples.to_be_bytes());
+            let mut traf_body = tfhd(track_id, 1000);
+            traf_body.extend(tfdt(0, decode_time));
+            traf_body.extend(box_bytes(b"trun", &trun_body));
+            moof_body.extend(box_bytes(b"traf", &traf_body));
+        }
+        let mut out = box_bytes(b"moof", &moof_body);
+        out.extend(box_bytes(b"mdat", &[0xCD; 16]));
+        out
+    }
+
+    fn fragment_decode_times(data: &[u8]) -> Vec<(u32, u64)> {
+        let mut out = Vec::new();
+        for entry in box_list(data, 0, data.len()).unwrap() {
+            let (pos, size, header_len, kind) =
+                (entry.pos, entry.size, entry.header_len, entry.kind);
+            if &kind != b"moof" {
+                continue;
+            }
+            for traf in box_list(data, pos + header_len, pos + size).unwrap() {
+                let (cpos, csize, cheader, ckind) =
+                    (traf.pos, traf.size, traf.header_len, traf.kind);
+                if &ckind != b"traf" {
+                    continue;
+                }
+                let timing = parse_traf(data, cpos + cheader, cpos + csize).unwrap();
+                out.push((timing.track_id, timing.tfdt_value));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn rebase_zero_base_handles_multiple_tracks_with_different_timescales() {
+        let mut rebaser = TimestampRebaser::default();
+        rebaser.reset_with_zero_base(None);
+
+        // 视频 90000Hz、音频 48000Hz：同一时刻的 tfdt 数值不同
+        let mut first = multi_track_fragment(8, &[(1, 90_000 * 60, 10), (2, 48_000 * 60, 10)]);
+        assert!(rebaser.rebase(&mut first).is_none());
+        assert_eq!(fragment_decode_times(&first), vec![(1, 0), (2, 0)]);
+
+        // 下一分片各轨道按自己的时间刻度前进
+        let mut second = multi_track_fragment(
+            9,
+            &[
+                (1, 90_000 * 60 + 90_000 * 5, 10),
+                (2, 48_000 * 60 + 48_000 * 5, 10),
+            ],
+        );
+        assert!(rebaser.rebase(&mut second).is_none());
+        assert_eq!(
+            fragment_decode_times(&second),
+            vec![(1, 90_000 * 5), (2, 48_000 * 5)]
+        );
     }
 }

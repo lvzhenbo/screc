@@ -26,7 +26,7 @@ url = "2.5.9"
 rand = "0.10.5"
 regex = "1.13.2"
 clap = { version = "4.6.10", features = ["derive"] }
-gpui-kit = "0.13.0"
+gpui-kit = "1.0.0"
 
 # 二进制大小优化配置
 [profile.release]

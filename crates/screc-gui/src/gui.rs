@@ -18,7 +18,7 @@ use gpui_kit::*;
 use gpui_kit::{Pixels, Size};
 use jiff::ZonedDateTime;
 
-use screc_core::config::AppConfig;
+use screc_core::config::{AppConfig, SegmentMode};
 
 use crate::shared_state::{LogEntry, LogLevel, ModelStatus, ModelStreamStatus, SharedGuiState};
 
@@ -715,6 +715,102 @@ impl AppView {
                         ),
                     )
                     .description("检查模特在线状态的时间间隔（即时生效）")
+                },
+                {
+                    let s = state.clone();
+                    SettingItem::new(
+                        "录制分段",
+                        SettingField::dropdown(
+                            vec![
+                                (
+                                    SharedString::from("none"),
+                                    SharedString::from("不分段（单个文件）"),
+                                ),
+                                (
+                                    SharedString::from("duration"),
+                                    SharedString::from("按时长分段"),
+                                ),
+                                (
+                                    SharedString::from("size"),
+                                    SharedString::from("按文件大小分段"),
+                                ),
+                            ],
+                            {
+                                let sc = s.clone();
+                                move |_: &App| {
+                                    SharedString::from(
+                                        sc.with_app_config(|c| c.get_segment_mode().as_str()),
+                                    )
+                                }
+                            },
+                            move |val: SharedString, _cx: &mut App| {
+                                let mode = SegmentMode::parse(&val).unwrap_or_default();
+                                s.with_app_config_mut(|c| c.segment_mode = Some(mode));
+                                Self::debounced_update_field(
+                                    "segment_mode",
+                                    serde_json::Value::String(mode.as_str().to_string()),
+                                    &s,
+                                );
+                            },
+                        ),
+                    )
+                    .description("默认不分段；新启动的录制任务生效")
+                },
+                {
+                    let s = state.clone();
+                    SettingItem::new(
+                        "分段时长 (分钟)",
+                        SettingField::number_input(
+                            NumberFieldOptions {
+                                min: 1.0,
+                                max: 1440.0,
+                                step: 5.0,
+                            },
+                            {
+                                let sc = s.clone();
+                                move |_: &App| {
+                                    sc.with_app_config(|c| c.get_segment_duration_minutes() as f64)
+                                }
+                            },
+                            move |val: f64, _cx: &mut App| {
+                                let v = (val as u64).max(1);
+                                s.with_app_config_mut(|c| c.segment_duration_minutes = Some(v));
+                                Self::debounced_update_field(
+                                    "segment_duration_minutes",
+                                    serde_json::Value::from(v),
+                                    &s,
+                                );
+                            },
+                        ),
+                    )
+                    .description("「按时长分段」模式下的单段时长（新启动的录制任务生效）")
+                },
+                {
+                    let s = state.clone();
+                    SettingItem::new(
+                        "分段大小 (MB)",
+                        SettingField::number_input(
+                            NumberFieldOptions {
+                                min: 1.0,
+                                max: 102400.0,
+                                step: 64.0,
+                            },
+                            {
+                                let sc = s.clone();
+                                move |_: &App| sc.with_app_config(|c| c.get_segment_size_mb() as f64)
+                            },
+                            move |val: f64, _cx: &mut App| {
+                                let v = (val as u64).max(1);
+                                s.with_app_config_mut(|c| c.segment_size_mb = Some(v));
+                                Self::debounced_update_field(
+                                    "segment_size_mb",
+                                    serde_json::Value::from(v),
+                                    &s,
+                                );
+                            },
+                        ),
+                    )
+                    .description("「按文件大小分段」模式下的单段大小（新启动的录制任务生效）")
                 },
             ]),
         ])

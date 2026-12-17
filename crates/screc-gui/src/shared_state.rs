@@ -293,6 +293,15 @@ impl SharedGuiState {
         }
     }
 
+    /// 分段切换时更新当前录制文件路径（不重置录制开始时间）
+    pub fn update_file_path(&self, username: &str, file_path: String) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(m) = inner.models.iter_mut().find(|m| m.username == username) {
+            m.file_path = Some(file_path);
+            inner.rebuild_models_snapshot();
+        }
+    }
+
     /// 追加一条日志
     pub fn push_log(&self, level: LogLevel, message: String) {
         let mut inner = self.inner.lock().unwrap();

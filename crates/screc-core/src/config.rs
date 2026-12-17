@@ -18,12 +18,56 @@ fn default_true() -> bool {
     true
 }
 
+/// 录制分段模式
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SegmentMode {
+    /// 不分段（单个文件）
+    #[default]
+    None,
+    /// 达到录制时长后切分
+    Duration,
+    /// 达到文件大小后切分
+    Size,
+}
+
+impl SegmentMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Duration => "duration",
+            Self::Size => "size",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "none" => Some(Self::None),
+            "duration" => Some(Self::Duration),
+            "size" => Some(Self::Size),
+            _ => None,
+        }
+    }
+}
+
+/// 运行时的分段阈值
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SegmentThreshold {
+    /// 单个分段达到该时长后切分
+    Duration(std::time::Duration),
+    /// 单个分段达到该字节数后切分
+    Size(u64),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub usernames: Option<Vec<ModelEntry>>, // 用户名列表（含启用状态）
     pub output_dir: Option<String>,         // 输出目录
     pub resolution: Option<u32>,            // 视频分辨率
     pub check_interval: Option<u64>,        // 检查间隔
+    pub segment_mode: Option<SegmentMode>,  // 录制分段模式
+    pub segment_duration_minutes: Option<u64>, // 按时长分段时的单段时长（分钟）
+    pub segment_size_mb: Option<u64>,       // 按大小分段时的单段大小（MB）
     pub debug: Option<bool>,                // 调试模式
     pub proxy: Option<String>,              // 代理地址
     pub proxy_username: Option<String>,     // 代理用户名
@@ -41,6 +85,9 @@ impl Default for AppConfig {
             output_dir: Some("downloads".to_string()),
             resolution: Some(1080),
             check_interval: Some(30),
+            segment_mode: Some(SegmentMode::None),
+            segment_duration_minutes: Some(60),
+            segment_size_mb: Some(1024),
             debug: Some(false),
             proxy: None,
             proxy_username: None,
@@ -142,6 +189,11 @@ impl AppConfig {
         self.output_dir = cli_args.output_dir.clone().or(self.output_dir.take());
         self.resolution = cli_args.resolution.or(self.resolution);
         self.check_interval = cli_args.check_interval.or(self.check_interval);
+        self.segment_mode = cli_args.segment_mode.or(self.segment_mode);
+        self.segment_duration_minutes = cli_args
+            .segment_duration
+            .or(self.segment_duration_minutes);
+        self.segment_size_mb = cli_args.segment_size.or(self.segment_size_mb);
         self.debug = cli_args.debug.or(self.debug);
         self.proxy = cli_args.proxy.clone().or(self.proxy.take());
         self.proxy_username = cli_args
@@ -189,6 +241,31 @@ impl AppConfig {
 
     pub fn get_check_interval(&self) -> u64 {
         self.check_interval.unwrap_or(30)
+    }
+
+    pub fn get_segment_mode(&self) -> SegmentMode {
+        self.segment_mode.unwrap_or_default()
+    }
+
+    pub fn get_segment_duration_minutes(&self) -> u64 {
+        self.segment_duration_minutes.unwrap_or(60).max(1)
+    }
+
+    pub fn get_segment_size_mb(&self) -> u64 {
+        self.segment_size_mb.unwrap_or(1024).max(1)
+    }
+
+    /// 根据分段模式生成运行时阈值，不分段返回 None
+    pub fn get_segment_threshold(&self) -> Option<SegmentThreshold> {
+        match self.get_segment_mode() {
+            SegmentMode::None => None,
+            SegmentMode::Duration => Some(SegmentThreshold::Duration(
+                std::time::Duration::from_secs(self.get_segment_duration_minutes().saturating_mul(60)),
+            )),
+            SegmentMode::Size => Some(SegmentThreshold::Size(
+                self.get_segment_size_mb().saturating_mul(1024 * 1024),
+            )),
+        }
     }
 
     pub fn get_debug(&self) -> bool {
@@ -254,6 +331,9 @@ pub struct CliArgs {
     pub output_dir: Option<String>,     // 输出目录
     pub resolution: Option<u32>,        // 视频分辨率
     pub check_interval: Option<u64>,    // 检查间隔
+    pub segment_mode: Option<SegmentMode>, // 录制分段模式
+    pub segment_duration: Option<u64>,  // 分段时长（分钟）
+    pub segment_size: Option<u64>,      // 分段大小（MB）
     pub debug: Option<bool>,            // 调试模式
     pub proxy: Option<String>,          // 代理地址
     pub proxy_username: Option<String>, // 代理用户名
@@ -269,6 +349,7 @@ pub struct Config {
     pub output_dir: String,             // 输出目录
     pub resolution: u32,                // 视频分辨率
     pub check_interval: u64,            // 检查间隔
+    pub segment: Option<SegmentThreshold>, // 录制分段阈值
     pub proxy: Option<String>,          // 代理地址
     pub proxy_username: Option<String>, // 代理用户名
     pub proxy_password: Option<String>, // 代理密码
@@ -290,11 +371,69 @@ impl Config {
             output_dir: app_config.get_output_dir(),
             resolution: app_config.get_resolution(),
             check_interval: app_config.get_check_interval(),
+            segment: app_config.get_segment_threshold(),
             proxy,
             proxy_username,
             proxy_password,
             cookies: app_config.get_cookies(),
             user_agent: app_config.get_user_agent(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn segment_defaults_disable_splitting() {
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.get_segment_mode(), SegmentMode::None);
+        assert_eq!(cfg.get_segment_duration_minutes(), 60);
+        assert_eq!(cfg.get_segment_size_mb(), 1024);
+        assert_eq!(cfg.get_segment_threshold(), None);
+    }
+
+    #[test]
+    fn segment_threshold_follows_selected_mode() {
+        let mut cfg = AppConfig::default();
+        cfg.segment_mode = Some(SegmentMode::Duration);
+        cfg.segment_duration_minutes = Some(30);
+        cfg.segment_size_mb = Some(1024);
+        assert_eq!(
+            cfg.get_segment_threshold(),
+            Some(SegmentThreshold::Duration(std::time::Duration::from_secs(1800)))
+        );
+
+        cfg.segment_mode = Some(SegmentMode::Size);
+        assert_eq!(
+            cfg.get_segment_threshold(),
+            Some(SegmentThreshold::Size(1024 * 1024 * 1024))
+        );
+
+        // 非正值按 1 处理
+        cfg.segment_size_mb = Some(0);
+        assert_eq!(
+            cfg.get_segment_threshold(),
+            Some(SegmentThreshold::Size(1024 * 1024))
+        );
+    }
+
+    #[test]
+    fn segment_config_uses_snake_case_json() {
+        let mut cfg = AppConfig::default();
+        cfg.segment_mode = Some(SegmentMode::Size);
+        cfg.segment_size_mb = Some(256);
+        let json = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(json["segment_mode"], "size");
+        assert_eq!(json["segment_size_mb"], 256);
+
+        let parsed: AppConfig = serde_json::from_str(
+            r#"{"segment_mode":"duration","segment_duration_minutes":15}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.get_segment_mode(), SegmentMode::Duration);
+        assert_eq!(parsed.get_segment_duration_minutes(), 15);
+        assert_eq!(parsed.get_segment_size_mb(), 1024);
     }
 }

@@ -2,12 +2,29 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use colored::Colorize;
 use log::{debug, error, info};
-use screc_core::config::{AppConfig, CliArgs, Config};
+use screc_core::config::{AppConfig, CliArgs, Config, SegmentMode};
 use screc_core::stripchat::StripChatRecorder;
 use screc_core::utils::{ProxyConfig, get_proxy_from_env};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::{Mutex, broadcast};
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum CliSegmentMode {
+    None,
+    Duration,
+    Size,
+}
+
+impl From<CliSegmentMode> for SegmentMode {
+    fn from(mode: CliSegmentMode) -> Self {
+        match mode {
+            CliSegmentMode::None => Self::None,
+            CliSegmentMode::Duration => Self::Duration,
+            CliSegmentMode::Size => Self::Size,
+        }
+    }
+}
 
 #[derive(Parser)]
 #[command(name = "screc")]
@@ -33,6 +50,18 @@ struct Cli {
     /// 离线时的检查间隔（秒）
     #[arg(long)]
     check_interval: Option<u64>,
+
+    /// 录制分段模式: none=不分段（默认）, duration=按时长分段, size=按文件大小分段
+    #[arg(long, value_enum)]
+    segment_mode: Option<CliSegmentMode>,
+
+    /// 分段时长（分钟，默认 60，仅 duration 模式生效）
+    #[arg(long)]
+    segment_duration: Option<u64>,
+
+    /// 分段大小（MB，默认 1024，仅 size 模式生效）
+    #[arg(long)]
+    segment_size: Option<u64>,
 
     /// 启用调试日志
     #[arg(short, long)]
@@ -75,6 +104,9 @@ impl From<&Cli> for CliArgs {
             output_dir: cli.output_dir.clone(),
             resolution: cli.resolution,
             check_interval: cli.check_interval,
+            segment_mode: cli.segment_mode.map(SegmentMode::from),
+            segment_duration: cli.segment_duration,
+            segment_size: cli.segment_size,
             debug: cli.debug.then_some(true),
             proxy: cli.proxy.clone(),
             proxy_username: cli.proxy_username.clone(),

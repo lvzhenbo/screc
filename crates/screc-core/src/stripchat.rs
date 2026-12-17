@@ -26,6 +26,8 @@ pub trait RecorderCallback: Send + Sync {
     fn on_recording_start(&self, username: &str, file_path: &str);
     /// 停止录制
     fn on_recording_stop(&self, username: &str);
+    /// 录制切换到新分段文件
+    fn on_segment_change(&self, _username: &str, _file_path: &str) {}
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -988,6 +990,12 @@ impl StripChatRecorder {
         // 如果可用，将关闭接收器传递给下载器
         if let Some(ref shutdown_rx) = self.shutdown_rx {
             downloader = downloader.with_shutdown_receiver(shutdown_rx.resubscribe());
+        }
+        if let Some(threshold) = self.config.segment {
+            downloader = downloader.with_segment_threshold(threshold);
+        }
+        if let Some(ref cb) = self.callback {
+            downloader = downloader.with_callback(cb.clone());
         }
 
         let username = self.config.username.clone();

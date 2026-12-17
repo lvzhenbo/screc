@@ -8,6 +8,7 @@
 
 - 🎥 **直播间监控** — 自动检测 StripChat 主播直播状态
 - 📹 **在线自动录制** — 检测到公开直播时立即开始录制
+- ✂️ **录制分段** — 可按录制时长或文件大小在分片边界自动切分为多个独立 MP4（默认不分段）
 - 🖥️ **原生 GUI** — 基于 [GPUI Kit](https://github.com/longbridge/gpui-kit) 的桌面客户端，支持实时状态监控、模特管理和日志查看
 - 🔄 **中断重试** — 网络错误和分片失败时自动重试
 - 👥 **多用户并发** — 同时监控和录制多个主播
@@ -94,6 +95,7 @@ screc -u "streamer1" --proxy "socks5://127.0.0.1:1080" --cookies "session_id=abc
 GUI 提供：
 
 - **模特状态表格** — 实时显示各模特的直播状态、录制状态、录制时长、文件路径
+- **录制设置** — 在设置页调整输出目录、分辨率、检查间隔、录制分段模式及阈值等
 - **模特管理** — 动态添加/删除/启用/禁用模特
 - **实时日志** — 彩色日志查看，支持自动滚动
 - **主题同步** — 跟随系统主题
@@ -107,6 +109,9 @@ GUI 提供：
 | `--output-dir`      | `-o`   | String | `downloads`   | 录制文件输出目录               |
 | `--resolution`      | `-r`   | u32    | `1080`        | 期望的视频分辨率高度           |
 | `--check-interval`  | —      | u64    | `30`          | 离线时的检查间隔（秒）         |
+| `--segment-mode`    | —      | String | `none`        | 录制分段模式：`none` 不分段 / `duration` 按时长 / `size` 按文件大小 |
+| `--segment-duration`| —      | u64    | `60`          | 按时长分段时的单段时长（分钟） |
+| `--segment-size`    | —      | u64    | `1024`        | 按文件大小分段时的单段大小（MB） |
 | `--debug`           | `-d`   | Flag   | `false`       | 启用调试日志                   |
 | `--proxy`           | —      | String | —             | 代理服务器 URL                 |
 | `--proxy-username`  | —      | String | —             | 代理认证用户名                 |
@@ -128,6 +133,9 @@ JSON 格式。使用 `screc --generate-config` 可快速生成。
 | `output_dir`     | String        | `"downloads"`      | 录制文件输出目录                         |
 | `resolution`     | Number        | `1080`             | 期望的视频分辨率高度                     |
 | `check_interval` | Number        | `30`               | 离线检查间隔（秒）                       |
+| `segment_mode`   | String        | `"none"`           | 录制分段模式：`none` 不分段 / `duration` 按时长 / `size` 按文件大小 |
+| `segment_duration_minutes` | Number | `60`           | 按时长分段时的单段时长（分钟）           |
+| `segment_size_mb` | Number       | `1024`             | 按文件大小分段时的单段大小（MB）         |
 | `debug`          | Boolean       | `false`            | 启用调试日志                             |
 | `proxy`          | String/null   | `null`             | 代理服务器 URL                           |
 | `proxy_username` | String/null   | `null`             | 代理认证用户名                           |
@@ -148,6 +156,9 @@ JSON 格式。使用 `screc --generate-config` 可快速生成。
   "output_dir": "downloads",
   "resolution": 1080,
   "check_interval": 30,
+  "segment_mode": "none",
+  "segment_duration_minutes": 60,
+  "segment_size_mb": 1024,
   "debug": false,
   "proxy": "socks5://127.0.0.1:1080",
   "proxy_username": null,
@@ -216,6 +227,8 @@ JSON 格式。使用 `screc --generate-config` 可快速生成。
 <output-dir>/<username>/<username>-<timestamp>.mp4    # 录制文件
 logs/screc-YYYY-MM-DD-HH-MM-SS.log                   # 日志文件
 ```
+
+开启录制分段后，每段单独保存为位于同一目录的 `<username>-<该段开始时间>.mp4`，切点在视频分片边界，每段都可独立播放。
 
 ## 故障排除
 

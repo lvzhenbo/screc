@@ -43,6 +43,10 @@ impl RecorderCallback for GuiRecorderCallback {
     fn on_recording_stop(&self, username: &str) {
         self.0.set_recording(username, false, None);
     }
+
+    fn on_segment_change(&self, username: &str, file_path: &str) {
+        self.0.update_file_path(username, file_path.to_string());
+    }
 }
 
 #[tokio::main]

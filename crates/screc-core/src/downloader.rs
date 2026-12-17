@@ -1,9 +1,13 @@
+use crate::config::SegmentThreshold;
 use crate::mp4;
+use crate::stripchat::RecorderCallback;
 use anyhow::{Result, anyhow};
+use jiff::ZonedDateTime;
 use log::{debug, error, info, warn};
 use reqwest::Client;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tokio::fs::File;
 use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio::sync::broadcast;
@@ -56,6 +60,15 @@ pub struct HlsDownloader {
     has_init_header: bool,                         // 文件开头是否已有可解析的初始化数据
     warned_missing_init: bool,                     // 是否已提示过缺少初始化分片
     rebaser: mp4::TimestampRebaser,                // 跨分片修正时间戳（直播重启后时间归零）
+    segment_threshold: Option<SegmentThreshold>,   // 分段阈值（None = 不分段）
+    callback: Option<Arc<dyn RecorderCallback>>,   // 外部回调（分段切换时通知）
+    cached_init_segment: Option<Vec<u8>>,          // 缓存的初始化分片（新分段开头需要补写）
+    current_segment_duration: f64,                 // 当前分段已写入的媒体时长（秒）
+    current_segment_bytes: u64,                    // 当前分段已写入的字节数
+    current_is_mpegts: bool,                       // 当前流是否为自包含的 MPEG-TS
+    split_warned_unsupported: bool,                // 是否已提示过当前流无法分段
+    used_output_paths: HashSet<PathBuf>,           // 已占用的分段输出路径（避免重名）
+    pending_finalizes: Vec<tokio::task::JoinHandle<()>>, // 后台分段收尾任务
 }
 
 impl HlsDownloader {
@@ -74,6 +87,65 @@ impl HlsDownloader {
             has_init_header: false,
             warned_missing_init: false,
             rebaser: mp4::TimestampRebaser::default(),
+            segment_threshold: None,
+            callback: None,
+            cached_init_segment: None,
+            current_segment_duration: 0.0,
+            current_segment_bytes: 0,
+            current_is_mpegts: false,
+            split_warned_unsupported: false,
+            used_output_paths: HashSet::new(),
+            pending_finalizes: Vec::new(),
+        }
+    }
+
+    /// 设置分段阈值
+    pub fn with_segment_threshold(mut self, threshold: SegmentThreshold) -> Self {
+        self.segment_threshold = Some(threshold);
+        self
+    }
+
+    /// 设置外部回调（分段切换时通知）
+    pub fn with_callback(mut self, callback: Arc<dyn RecorderCallback>) -> Self {
+        self.callback = Some(callback);
+        self
+    }
+
+    /// 当前分段是否已达到阈值
+    fn segment_limit_reached(&self) -> bool {
+        match self.segment_threshold {
+            Some(SegmentThreshold::Duration(limit)) => {
+                self.current_segment_duration >= limit.as_secs_f64()
+            }
+            Some(SegmentThreshold::Size(limit)) => self.current_segment_bytes >= limit,
+            None => false,
+        }
+    }
+
+    /// 当前流能否切分：fMP4 需要缓存的初始化分片，MPEG-TS 分片自包含
+    fn can_split_segment(&self) -> bool {
+        self.cached_init_segment.is_some() || self.current_is_mpegts
+    }
+
+    /// 生成下一分段的输出文件名（同目录按时间戳命名，重名时追加序号）
+    fn next_segment_output_path(&mut self, original: &Path) -> PathBuf {
+        let dir = original.parent().map(Path::to_path_buf).unwrap_or_default();
+        let mut attempt = 0u32;
+        loop {
+            let timestamp = ZonedDateTime::now()
+                .strftime("%Y-%m-%d-%H-%M-%S")
+                .to_string();
+            let filename = if attempt == 0 {
+                format!("{}-{}.mp4", self.username, timestamp)
+            } else {
+                format!("{}-{}-{}.mp4", self.username, timestamp, attempt)
+            };
+            let candidate = dir.join(filename);
+            if !self.used_output_paths.contains(&candidate) && !candidate.exists() {
+                self.used_output_paths.insert(candidate.clone());
+                return candidate;
+            }
+            attempt += 1;
         }
     }
 
@@ -156,7 +228,9 @@ impl HlsDownloader {
         debug!("[{}] 开始 HLS 下载到: {:?}", self.username, output_path);
 
         // 为原始 MP4 分片创建临时文件（fMP4），使用 BufWriter 减少系统调用
-        let temp_path = output_path.with_extension("tmp.mp4");
+        let mut current_output_path = output_path.to_path_buf();
+        self.used_output_paths.insert(current_output_path.clone());
+        let mut temp_path = current_output_path.with_extension("tmp.mp4");
         let file = File::create(&temp_path).await?;
         let mut output_file = BufWriter::with_capacity(256 * 1024, file); // 256KB 缓冲
         let mut has_downloaded_content = false;
@@ -198,6 +272,83 @@ impl HlsDownloader {
                     has_downloaded_content = true;
                     consecutive_empty_playlists = 0;
                     consecutive_pending_retries = 0;
+                    if self.segment_limit_reached() {
+                        if !self.can_split_segment() {
+                            if !self.split_warned_unsupported {
+                                self.split_warned_unsupported = true;
+                                warn!(
+                                    "[{}] 当前流缺少初始化分片，无法分段，将继续录制为单个文件",
+                                    self.username
+                                );
+                            }
+                        } else {
+                            let next_output = self.next_segment_output_path(output_path);
+                            let next_temp = next_output.with_extension("tmp.mp4");
+                            match File::create(&next_temp).await {
+                                Ok(new_file) => {
+                                    if let Err(e) = output_file.flush().await {
+                                        error!(
+                                            "[{}] 刷新分段文件缓冲区失败: {}",
+                                            self.username, e
+                                        );
+                                    }
+                                    let finished_temp = std::mem::replace(&mut temp_path, next_temp);
+                                    let finished_output = std::mem::replace(
+                                        &mut current_output_path,
+                                        next_output.clone(),
+                                    );
+                                    let username = self.username.clone();
+                                    let has_init = self.has_init_header;
+                                    self.pending_finalizes.push(tokio::spawn(
+                                        Self::finalize_segment(
+                                            username,
+                                            finished_temp,
+                                            finished_output,
+                                            has_init,
+                                        ),
+                                    ));
+
+                                    // 旧 writer 在此被 drop 并关闭文件
+                                    output_file = BufWriter::with_capacity(256 * 1024, new_file);
+                                    if let Some(ref init) = self.cached_init_segment {
+                                        if let Err(e) = output_file.write_all(init).await {
+                                            error!(
+                                                "[{}] 写入初始化分片到新分段失败: {}",
+                                                self.username, e
+                                            );
+                                            // 走统一的收尾路径，确保已启动的分段收尾任务都被等待
+                                            break 'main Err(anyhow!(
+                                                "写入初始化分片到新分段失败: {}",
+                                                e
+                                            ));
+                                        }
+                                        self.rebaser.reset_with_zero_base(Some(init));
+                                        self.current_segment_bytes = init.len() as u64;
+                                    } else {
+                                        self.rebaser.reset_with_zero_base(None);
+                                        self.current_segment_bytes = 0;
+                                    }
+                                    self.current_segment_duration = 0.0;
+                                    info!(
+                                        "[{}] 分段达到阈值，开始录制到新文件: {:?}",
+                                        self.username, next_output
+                                    );
+                                    if let Some(ref cb) = self.callback {
+                                        cb.on_segment_change(
+                                            &self.username,
+                                            &next_output.display().to_string(),
+                                        );
+                                    }
+                                }
+                                Err(e) => {
+                                    error!(
+                                        "[{}] 创建新分段文件失败，将继续写入当前文件: {}",
+                                        self.username, e
+                                    );
+                                }
+                            }
+                        }
+                    }
                     continue;
                 }
                 Ok((RoundOutcome::NoNewSegments, target_duration)) => {
@@ -271,85 +422,13 @@ impl HlsDownloader {
 
         // 只有在实际下载了内容时才进行转换
         if has_downloaded_content {
-            let original_len = std::fs::metadata(&temp_path).map(|m| m.len()).unwrap_or(0);
-            // 转换前先修复结构损坏：写入过程被中断或混入损坏分片都会让 box 错位
-            // 录制文件可能很大，放到阻塞线程池里扫描，避免卡住其他下载任务
-            let repair_path = temp_path.clone();
-            let repair_result =
-                match tokio::task::spawn_blocking(move || mp4::repair_file(&repair_path)).await {
-                    Ok(result) => result,
-                    Err(e) => Err(anyhow!("修复临时文件的任务执行失败: {}", e)),
-                };
-            match repair_result {
-                Ok(Some(report)) => {
-                    if report.dropped_bytes > 0 {
-                        warn!(
-                            "[{}] 临时文件结构损坏，已修复：丢弃 {} 字节（{} -> {} 字节）{}",
-                            self.username,
-                            report.dropped_bytes,
-                            report.original_len,
-                            report.final_len,
-                            if report.resynced {
-                                "，已跳过损坏区域并保留后续数据"
-                            } else {
-                                ""
-                            }
-                        );
-                    }
-                    if report.empty_samples_removed > 0 {
-                        warn!(
-                            "[{}] 已移除 {} 个长度为 0 的采样（否则播放器会拒绝整个文件）",
-                            self.username, report.empty_samples_removed
-                        );
-                    }
-                }
-                Ok(None) => debug!("[{}] 临时文件结构完整，无需修复", self.username),
-                Err(e) => warn!("[{}] 修复临时文件失败: {}", self.username, e),
-            }
-
-            let usable_len = std::fs::metadata(&temp_path).map(|m| m.len()).unwrap_or(0);
-            if usable_len < MIN_SEGMENT_SIZE as u64 {
-                if original_len < MIN_SEGMENT_SIZE as u64 {
-                    error!(
-                        "[{}] 没有可用的视频数据 ({} 字节)，跳过转换",
-                        self.username, usable_len
-                    );
-                    if let Err(e) = tokio::fs::remove_file(&temp_path).await {
-                        debug!("[{}] 清理无效临时文件失败: {}", self.username, e);
-                    }
-                } else {
-                    // 本来有数据却变成不可用：保留原始文件，避免误删仅剩的内容
-                    error!(
-                        "[{}] 修复后数据异常 ({} -> {} 字节)，跳过转换；原始数据已保留在: {:?}",
-                        self.username, original_len, usable_len, temp_path
-                    );
-                }
-            } else if !self.has_init_header {
-                // 没有 moov 时 FFmpeg 必然无法解析，保留原始数据供人工恢复
-                error!(
-                    "[{}] 录制数据缺少初始化分片（moov），跳过转换；原始数据已保留在: {:?}",
-                    self.username, temp_path
-                );
-            } else {
-                debug!("[{}] 正在将录制内容转换为 MP4 格式...", self.username);
-                match self.convert_ts_to_mp4(&temp_path, output_path).await {
-                    Ok(()) => {
-                        info!("[{}] 视频转换成功完成", self.username);
-                        // 转换成功，清理临时文件
-                        if let Err(e) = tokio::fs::remove_file(&temp_path).await {
-                            error!("[{}] 清理临时文件失败: {}", self.username, e);
-                        }
-                    }
-                    Err(e) => {
-                        error!("[{}] 视频转换失败: {}", self.username, e);
-                        // 保留临时文件以便手动恢复
-                        warn!(
-                            "[{}] 原始数据已保留在: {:?}，可手动用 ffmpeg 修复",
-                            self.username, temp_path
-                        );
-                    }
-                }
-            }
+            Self::finalize_segment(
+                self.username.clone(),
+                temp_path.clone(),
+                current_output_path.clone(),
+                self.has_init_header,
+            )
+            .await;
         } else {
             debug!("[{}] 没有下载任何内容，跳过视频转换", self.username);
             // 清理空临时文件
@@ -358,7 +437,102 @@ impl HlsDownloader {
             }
         }
 
+        // 等待后台分段收尾任务全部完成
+        for handle in self.pending_finalizes.drain(..) {
+            if let Err(e) = handle.await {
+                error!("[{}] 分段收尾任务执行失败: {}", self.username, e);
+            }
+        }
+
         download_result
+    }
+
+    /// 收尾一个临时文件：修复结构、校验数据，再用 FFmpeg 转封装为最终 MP4
+    async fn finalize_segment(
+        username: String,
+        temp_path: PathBuf,
+        output_path: PathBuf,
+        has_init_header: bool,
+    ) {
+        let original_len = std::fs::metadata(&temp_path).map(|m| m.len()).unwrap_or(0);
+        // 转换前先修复结构损坏：写入过程被中断或混入损坏分片都会让 box 错位
+        // 录制文件可能很大，放到阻塞线程池里扫描，避免卡住其他下载任务
+        let repair_path = temp_path.clone();
+        let repair_result =
+            match tokio::task::spawn_blocking(move || mp4::repair_file(&repair_path)).await {
+                Ok(result) => result,
+                Err(e) => Err(anyhow!("修复临时文件的任务执行失败: {}", e)),
+            };
+        match repair_result {
+            Ok(Some(report)) => {
+                if report.dropped_bytes > 0 {
+                    warn!(
+                        "[{}] 临时文件结构损坏，已修复：丢弃 {} 字节（{} -> {} 字节）{}",
+                        username,
+                        report.dropped_bytes,
+                        report.original_len,
+                        report.final_len,
+                        if report.resynced {
+                            "，已跳过损坏区域并保留后续数据"
+                        } else {
+                            ""
+                        }
+                    );
+                }
+                if report.empty_samples_removed > 0 {
+                    warn!(
+                        "[{}] 已移除 {} 个长度为 0 的采样（否则播放器会拒绝整个文件）",
+                        username, report.empty_samples_removed
+                    );
+                }
+            }
+            Ok(None) => debug!("[{}] 临时文件结构完整，无需修复", username),
+            Err(e) => warn!("[{}] 修复临时文件失败: {}", username, e),
+        }
+
+        let usable_len = std::fs::metadata(&temp_path).map(|m| m.len()).unwrap_or(0);
+        if usable_len < MIN_SEGMENT_SIZE as u64 {
+            if original_len < MIN_SEGMENT_SIZE as u64 {
+                error!(
+                    "[{}] 没有可用的视频数据 ({} 字节)，跳过转换",
+                    username, usable_len
+                );
+                if let Err(e) = tokio::fs::remove_file(&temp_path).await {
+                    debug!("[{}] 清理无效临时文件失败: {}", username, e);
+                }
+            } else {
+                // 本来有数据却变成不可用：保留原始文件，避免误删仅剩的内容
+                error!(
+                    "[{}] 修复后数据异常 ({} -> {} 字节)，跳过转换；原始数据已保留在: {:?}",
+                    username, original_len, usable_len, temp_path
+                );
+            }
+        } else if !has_init_header {
+            // 没有 moov 时 FFmpeg 必然无法解析，保留原始数据供人工恢复
+            error!(
+                "[{}] 录制数据缺少初始化分片（moov），跳过转换；原始数据已保留在: {:?}",
+                username, temp_path
+            );
+        } else {
+            debug!("[{}] 正在将录制内容转换为 MP4 格式...", username);
+            match Self::convert_ts_to_mp4(&username, &temp_path, &output_path).await {
+                Ok(()) => {
+                    info!("[{}] 视频转换成功完成", username);
+                    // 转换成功，清理临时文件
+                    if let Err(e) = tokio::fs::remove_file(&temp_path).await {
+                        error!("[{}] 清理临时文件失败: {}", username, e);
+                    }
+                }
+                Err(e) => {
+                    error!("[{}] 视频转换失败: {}", username, e);
+                    // 保留临时文件以便手动恢复
+                    warn!(
+                        "[{}] 原始数据已保留在: {:?}，可手动用 ffmpeg 修复",
+                        username, temp_path
+                    );
+                }
+            }
+        }
     }
 
     /// 下载播放列表分片（单线程顺序下载）
@@ -452,14 +626,16 @@ impl HlsDownloader {
                         Ok(data) => {
                             self.rebaser.register_init(&data);
                             output_file.write_all(&data).await?;
-                            self.init_segment_downloaded = true;
-                            self.has_init_header = true;
-                            init_just_downloaded = true;
+                            self.current_segment_bytes += data.len() as u64;
                             debug!(
                                 "[{}] 初始化分片下载成功 ({} 字节)",
                                 self.username,
                                 data.len()
                             );
+                            self.cached_init_segment = Some(data);
+                            self.init_segment_downloaded = true;
+                            self.has_init_header = true;
+                            init_just_downloaded = true;
                         }
                         Err(e) => {
                             error!("[{}] 初始化分片下载失败: {}", self.username, e);
@@ -468,12 +644,18 @@ impl HlsDownloader {
                     }
                 }
 
-                // 收集新分片信息：(segment_url, segment_uri)
-                let new_segments: Vec<(String, String)> = media_playlist
+                // 收集新分片信息：(segment_url, segment_uri, duration_secs)
+                let new_segments: Vec<(String, String, f32)> = media_playlist
                     .segments
                     .iter()
                     .filter(|seg| !self.downloaded_segments.contains(&seg.uri))
-                    .map(|seg| (Self::resolve_url(&base_url, &seg.uri), seg.uri.clone()))
+                    .map(|seg| {
+                        (
+                            Self::resolve_url(&base_url, &seg.uri),
+                            seg.uri.clone(),
+                            seg.duration,
+                        )
+                    })
                     .collect();
 
                 if new_segments.is_empty() {
@@ -510,7 +692,7 @@ impl HlsDownloader {
                 let mut any_failed_pending = false;
                 let total_visible = self.total_processed_segments + new_count;
 
-                for (seg_url, seg_uri) in &new_segments {
+                for (seg_url, seg_uri, seg_duration) in &new_segments {
                     let result = self.download_with_retry(seg_url, SegmentKind::Media).await;
 
                     match &result {
@@ -532,6 +714,8 @@ impl HlsDownloader {
                             );
                             output_file.write_all(data).await?;
                             self.total_processed_segments += 1;
+                            self.current_segment_duration += f64::from(*seg_duration);
+                            self.current_segment_bytes += data.len() as u64;
                             self.segments_since_flush += 1;
                             if self.segments_since_flush >= FLUSH_INTERVAL {
                                 output_file.flush().await?;
@@ -594,6 +778,7 @@ impl HlsDownloader {
         // MPEG-TS 分片自带完整数据，既不需要初始化分片也没有 mfhd
         if mp4::looks_like_mpegts(data) {
             self.has_init_header = true;
+            self.current_is_mpegts = true;
             return;
         }
 
@@ -871,26 +1056,22 @@ impl HlsDownloader {
     ///
     /// 先按常规参数转封装；失败后用宽松参数（忽略损坏数据）再试一次，
     /// 尽量抢救出可播放的内容。
-    async fn convert_ts_to_mp4(&self, input_path: &Path, output_path: &Path) -> Result<()> {
-        info!("[{}] 使用 FFmpeg 将 fMP4 转换为 MP4...", self.username);
+    async fn convert_ts_to_mp4(username: &str, input_path: &Path, output_path: &Path) -> Result<()> {
+        info!("[{}] 使用 FFmpeg 将 fMP4 转换为 MP4...", username);
 
-        if let Err(e) = self.run_ffmpeg_remux(input_path, output_path, false).await {
-            warn!(
-                "[{}] FFmpeg 常规转换失败，改用宽松模式重试: {}",
-                self.username, e
-            );
-            self.run_ffmpeg_remux(input_path, output_path, true)
+        if let Err(e) = Self::run_ffmpeg_remux(input_path, output_path, false).await {
+            warn!("[{}] FFmpeg 常规转换失败，改用宽松模式重试: {}", username, e);
+            Self::run_ffmpeg_remux(input_path, output_path, true)
                 .await
                 .map_err(|e| anyhow!("FFmpeg 转换失败: {}", e))?;
         }
 
-        info!("[{}] 录制已保存到: {:?}", self.username, output_path);
+        info!("[{}] 录制已保存到: {:?}", username, output_path);
         Ok(())
     }
 
     /// 执行一次 FFmpeg 转封装
     async fn run_ffmpeg_remux(
-        &self,
         input_path: &Path,
         output_path: &Path,
         tolerant: bool,
@@ -963,4 +1144,68 @@ fn summarize_ffmpeg_stderr(stderr: &[u8]) -> String {
 
     let start = lines.len().saturating_sub(MAX_LINES);
     lines[start..].join(" | ").chars().take(MAX_CHARS).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn downloader(threshold: Option<SegmentThreshold>) -> HlsDownloader {
+        let mut d = HlsDownloader::new(Client::new(), "tester".to_string());
+        if let Some(t) = threshold {
+            d = d.with_segment_threshold(t);
+        }
+        d
+    }
+
+    #[test]
+    fn limit_not_reached_without_threshold_or_below_limit() {
+        let mut d = downloader(None);
+        d.current_segment_duration = 10_000.0;
+        d.current_segment_bytes = u64::MAX;
+        assert!(!d.segment_limit_reached());
+
+        let mut d = downloader(Some(SegmentThreshold::Duration(Duration::from_secs(60))));
+        d.current_segment_duration = 59.9;
+        assert!(!d.segment_limit_reached());
+        d.current_segment_duration = 60.0;
+        assert!(d.segment_limit_reached());
+
+        let mut d = downloader(Some(SegmentThreshold::Size(1000)));
+        d.current_segment_bytes = 999;
+        assert!(!d.segment_limit_reached());
+        d.current_segment_bytes = 1000;
+        assert!(d.segment_limit_reached());
+    }
+
+    #[test]
+    fn split_supported_only_with_cached_init_or_mpegts() {
+        let mut d = downloader(Some(SegmentThreshold::Size(1000)));
+        assert!(!d.can_split_segment());
+        d.cached_init_segment = Some(vec![0u8; 8]);
+        assert!(d.can_split_segment());
+
+        let mut d = downloader(Some(SegmentThreshold::Size(1000)));
+        d.current_is_mpegts = true;
+        assert!(d.can_split_segment());
+    }
+
+    #[test]
+    fn next_segment_output_path_is_unique() {
+        let dir = std::env::temp_dir().join(format!("screc-seg-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let original = dir.join("tester-2026-01-01-00-00-00.mp4");
+        let mut d = downloader(Some(SegmentThreshold::Size(1000)));
+        d.used_output_paths.insert(original.clone());
+
+        let a = d.next_segment_output_path(&original);
+        let b = d.next_segment_output_path(&original);
+        assert_eq!(a.parent(), Some(dir.as_path()));
+        assert_ne!(a, original);
+        assert_ne!(a, b);
+        assert!(a.file_name().unwrap().to_string_lossy().starts_with("tester-"));
+        assert_eq!(a.extension().and_then(|e| e.to_str()), Some("mp4"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
